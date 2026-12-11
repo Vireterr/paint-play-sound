@@ -69,8 +69,8 @@ const DEFAULT_PRESETS: SoundPreset[] = [
 ];
 
 const DEFAULT_SONIFICATION: SonificationSettings = {
-  bands: 6,
-  baseOctave: 3,
+  bands: 30,
+  baseOctave: 2,
   oscType: "auto",
   volume: 0.08,
   scanStep: 3,
@@ -312,154 +312,126 @@ function Index() {
     [ensureAudio],
   );
 
+  type Voice = { pulse: GainNode; tri: GainNode; sq: GainNode; filter: BiquadFilterNode };
+  const bankRef = useRef<{ key: string; voices: Voice[]; out: GainNode } | null>(null);
+  const imgCacheRef = useRef<{ img: HTMLImageElement; w: number; h: number; data: Uint8ClampedArray } | null>(null);
+
+  const getBank = useCallback((rows: number, octave: number) => {
+    const ctx = ensureAudio();
+    const master = masterRef.current!;
+    const key = `${rows}:${octave}`;
+    if (bankRef.current?.key === key) return bankRef.current;
+    if (bankRef.current) {
+      const old = bankRef.current.out;
+      old.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+      setTimeout(() => old.disconnect(), 400);
+    }
+    const out = ctx.createGain();
+    out.gain.value = 0;
+    out.connect(master);
+    const wave = createPulseWave(ctx, 0.25);
+    const steps = [0, 2, 4, 7, 9];
+    const base = 32.7 * Math.pow(2, octave - 1);
+    const voices: Voice[] = [];
+    for (let r = 0; r < rows; r++) {
+      const semis = 12 * Math.floor(r / 5) + (steps[r % 5] ?? 0);
+      const freq = base * Math.pow(2, semis / 12);
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      const pan = ctx.createStereoPanner();
+      pan.pan.value = ((r % 2) * 2 - 1) * 0.35 * (r / rows);
+      filter.connect(pan);
+      pan.connect(out);
+      const mk = (type: OscillatorType | "pulse") => {
+        const o = ctx.createOscillator();
+        if (type === "pulse") o.setPeriodicWave(wave); else o.type = type;
+        o.frequency.value = freq;
+        const g = ctx.createGain();
+        g.gain.value = 0;
+        o.connect(g);
+        g.connect(filter);
+        o.start();
+        return g;
+      };
+      voices.push({ pulse: mk("pulse"), tri: mk("triangle"), sq: mk("square"), filter });
+    }
+    bankRef.current = { key, voices, out };
+    return bankRef.current;
+  }, [ensureAudio]);
+
+  const muteBank = useCallback(() => {
+    const bank = bankRef.current;
+    const ctx = audioRef.current;
+    if (bank && ctx) bank.out.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+  }, []);
+
+  // Спектрографический сонификатор: Y = высота, яркость = громкость, R/G/B = pulse/triangle/square
   const sonifyColumn = useCallback(
     (canvasX: number) => {
       if (!bgImage || !imageSonification) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
-
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      const w = canvas.clientWidth;
-      const h = canvas.clientHeight;
-
-      const offCanvas = document.createElement("canvas");
-      offCanvas.width = w;
-      offCanvas.height = h;
-      const offCtx = offCanvas.getContext("2d")!;
-      offCtx.drawImage(bgImage, 0, 0, w, h);
-
-      const imgData = offCtx.getImageData(canvasX, 0, 1, h);
-      const data = imgData.data;
-
-      const audioCtx = ensureAudio();
-      const master = masterRef.current;
-      if (!master) return;
-
+      const w = Math.max(1, Math.floor(canvas.clientWidth));
+      const h = Math.max(1, Math.floor(canvas.clientHeight));
+      let cache = imgCacheRef.current;
+      if (!cache || cache.img !== bgImage || cache.w !== w || cache.h !== h) {
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext("2d", { willReadFrequently: true })!;
+        octx.drawImage(bgImage, 0, 0, w, h);
+        cache = { img: bgImage, w, h, data: octx.getImageData(0, 0, w, h).data };
+        imgCacheRef.current = cache;
+      }
       const settings = sonSettingsRef.current;
-      const BANDS = settings.bands;
-      const bandHeight = Math.floor(h / BANDS);
-      const now = audioCtx.currentTime;
-      const dur = 0.12;
-
-      // Базовая частота от октавы
-      const baseFreqs: Record<number, number> = {
-        2: 65.41,  // C2
-        3: 130.81, // C3
-        4: 261.63, // C4
-        5: 523.25, // C5
-      };
-      const baseFreq = baseFreqs[settings.baseOctave] ?? 130.81;
-
-      for (let b = 0; b < BANDS; b++) {
-        let totalBrightness = 0;
-        let totalR = 0, totalG = 0, totalB = 0;
-        let pixelCount = 0;
-
-        for (let y = b * bandHeight; y < (b + 1) * bandHeight && y < h; y++) {
-          const idx = y * 4;
-          const r = data[idx]!;
-          const g = data[idx + 1]!;
-          const bl = data[idx + 2]!;
-          const alpha = data[idx + 3]!;
-          
-          if (alpha < 30) continue;
-          
-          const brightness = (r + g + bl) / 3;
-          totalBrightness += brightness;
-          totalR += r;
-          totalG += g;
-          totalB += bl;
-          pixelCount++;
+      const rows = Math.max(4, settings.bands);
+      const bank = getBank(rows, settings.baseOctave);
+      const ctx = audioRef.current!;
+      const now = ctx.currentTime;
+      const tc = 0.01 + settings.scanStep * 0.008;
+      bank.out.gain.setTargetAtTime(1, now, 0.05);
+      const x0 = Math.max(0, Math.min(w - 3, Math.floor(canvasX) - 1));
+      const rowH = h / rows;
+      const norm = 1 / Math.sqrt(rows);
+      for (let r = 0; r < rows; r++) {
+        const v = bank.voices[r]!;
+        const yTop = Math.floor(h - (r + 1) * rowH);
+        const yBot = Math.floor(h - r * rowH);
+        let R = 0, G = 0, B = 0, n = 0;
+        for (let y = Math.max(0, yTop); y < Math.min(h, yBot); y++) {
+          for (let dx = 0; dx < 3; dx++) {
+            const i = (y * w + x0 + dx) * 4;
+            const a = cache.data[i + 3] ?? 0;
+            if (a < 30) continue;
+            R += cache.data[i] ?? 0; G += cache.data[i + 1] ?? 0; B += cache.data[i + 2] ?? 0; n++;
+          }
         }
-
-        if (pixelCount === 0) continue;
-
-        const avgBrightness = totalBrightness / pixelCount;
-        const avgR = totalR / pixelCount;
-        const avgG = totalG / pixelCount;
-        const avgB = totalB / pixelCount;
-
-        if (avgBrightness < settings.minBrightness) continue;
-
-        const noteIdx = Math.round((1 - avgBrightness / 255) * (SCALE.length - 1));
-        const semitone = SCALE[Math.max(0, Math.min(SCALE.length - 1, noteIdx))] ?? 0;
-        const freq = baseFreq * Math.pow(2, semitone / 12);
-
-        const vol = (avgBrightness / 255) * settings.volume;
-
-        let oscType: OscillatorType;
-        if (settings.oscType === "auto") {
-          if (avgR > avgG && avgR > avgB) oscType = "sawtooth";
-          else if (avgG > avgR && avgG > avgB) oscType = "triangle";
-          else if (avgB > avgR && avgB > avgG) oscType = "square";
-          else oscType = "sine";
-        } else {
-          oscType = settings.oscType;
+        let gp = 0, gt = 0, gs = 0, cutoff = settings.filterFreq;
+        if (n > 0) {
+          R /= n; G /= n; B /= n;
+          const bright = (R + G + B) / 3;
+          if (bright >= settings.minBrightness) {
+            const mx = Math.max(R, G, B), mn = Math.min(R, G, B);
+            const sat = mx > 0 ? (mx - mn) / mx : 0;
+            const amp = Math.pow(bright / 255, 1.5) * settings.volume * 4 * norm;
+            const sum = R + G + B || 1;
+            gp = amp * (R / sum); gt = amp * (G / sum) * 1.6; gs = amp * (B / sum) * 0.8;
+            cutoff = settings.filterFreq * (0.4 + sat * 1.2);
+          }
         }
-
-        let sourceNode: AudioNode;
-        if (oscType === "noise") {
-          const noise = audioCtx.createBufferSource();
-          noise.buffer = noiseBufferRef.current!;
-          noise.loop = true;
-          sourceNode = noise;
-          noise.start(now);
-          noise.stop(now + dur + 0.05);
-        } else if (oscType === "pulse") {
-          const osc = audioCtx.createOscillator();
-          osc.setPeriodicWave(createPulseWave(audioCtx, 0.5));
-          osc.frequency.setValueAtTime(freq, now);
-          sourceNode = osc;
-          osc.start(now);
-          osc.stop(now + dur + 0.05);
-        } else {
-          const osc = audioCtx.createOscillator();
-          osc.type = oscType;
-          osc.frequency.setValueAtTime(freq, now);
-          sourceNode = osc;
-          osc.start(now);
-          osc.stop(now + dur + 0.05);
-        }
-
-        const filter = audioCtx.createBiquadFilter();
-        filter.type = "lowpass";
-        filter.frequency.setValueAtTime(settings.filterFreq, now);
-        filter.Q.value = settings.filterQ;
-
-        const gain = audioCtx.createGain();
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.exponentialRampToValueAtTime(vol, now + 0.01);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-
-        const pan = audioCtx.createStereoPanner();
-        pan.pan.value = (b / BANDS) * 2 - 1;
-
-        let delayNode: DelayNode | null = null;
-        let feedbackNode: GainNode | null = null;
-        if (settings.delayTime > 0 && settings.delayFeedback > 0) {
-          delayNode = audioCtx.createDelay(1.5);
-          delayNode.delayTime.value = settings.delayTime;
-          feedbackNode = audioCtx.createGain();
-          feedbackNode.gain.value = settings.delayFeedback;
-          delayNode.connect(feedbackNode);
-          feedbackNode.connect(delayNode);
-        }
-
-        sourceNode.connect(filter);
-        filter.connect(gain);
-        gain.connect(pan);
-        pan.connect(master);
-
-        if (delayNode && feedbackNode) {
-          gain.connect(delayNode);
-          delayNode.connect(master);
-        }
+        v.pulse.gain.setTargetAtTime(gp, now, tc);
+        v.tri.gain.setTargetAtTime(gt, now, tc);
+        v.sq.gain.setTargetAtTime(gs, now, tc);
+        v.filter.frequency.setTargetAtTime(Math.min(16000, cutoff), now, tc);
+        v.filter.Q.value = settings.filterQ;
       }
     },
-    [bgImage, imageSonification, ensureAudio],
+    [bgImage, imageSonification, getBank],
   );
+
+  useEffect(() => {
+    if (!bgImage || !imageSonification || !playing) muteBank();
+  }, [bgImage, imageSonification, playing, muteBank]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -509,15 +481,13 @@ function Index() {
 
       if (bgImage) {
         ctx.drawImage(bgImage, 0, 0, w, h);
-        ctx.fillStyle = "rgba(0, 0, 0, 0.3)";
-        ctx.fillRect(0, 0, w, h);
       } else {
         ctx.fillStyle = "oklch(0.19 0.03 265)";
         ctx.fillRect(0, 0, w, h);
       }
 
       ctx.lineWidth = 1;
-      for (let i = 0; i < SCALE.length; i++) {
+      for (let i = 0; !bgImage && i < SCALE.length; i++) {
         const y = (i / (SCALE.length - 1)) * h;
         ctx.strokeStyle = `oklch(0.35 0.03 265 / ${i % 7 === 0 ? 0.6 : 0.25})`;
         ctx.beginPath();
@@ -552,8 +522,7 @@ function Index() {
 
         if (imageSonification && bgImage) {
           const currentX = Math.floor(x);
-          const step = sonSettingsRef.current.scanStep;
-          if (currentX !== lastSonifyXRef.current && currentX % step === 0) {
+          if (currentX !== lastSonifyXRef.current) {
             sonifyColumn(currentX);
             lastSonifyXRef.current = currentX;
           }
@@ -1020,7 +989,7 @@ function Index() {
                 <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
                   <div className="flex flex-col gap-1">
                     <label className="text-xs text-muted-foreground">Голоса: {sonSettings.bands}</label>
-                    <input type="range" min={1} max={12} step={1} value={sonSettings.bands} onChange={(e) => updateSonSettings({ bands: Number(e.target.value) })} />
+                    <input type="range" min={10} max={50} step={5} value={sonSettings.bands} onChange={(e) => updateSonSettings({ bands: Number(e.target.value) })} />
                   </div>
                   <div className="flex flex-col gap-1">
                     <label className="text-xs text-muted-foreground">Октава: C{sonSettings.baseOctave}</label>
@@ -1043,7 +1012,7 @@ function Index() {
                     <input type="range" min={0} max={30} step={1} value={sonSettings.volume * 100} onChange={(e) => updateSonSettings({ volume: Number(e.target.value) / 100 })} />
                   </div>
                   <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Шаг сканирования: {sonSettings.scanStep} px</label>
+                    <label className="text-xs text-muted-foreground">Плавность: {sonSettings.scanStep}</label>
                     <input type="range" min={1} max={20} step={1} value={sonSettings.scanStep} onChange={(e) => updateSonSettings({ scanStep: Number(e.target.value) })} />
                   </div>
                   <div className="flex flex-col gap-1">
