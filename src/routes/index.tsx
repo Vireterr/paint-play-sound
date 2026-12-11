@@ -172,7 +172,7 @@ function Index() {
   const noiseBufferRef = useRef<AudioBuffer | null>(null);
 
   const [presets, setPresets] = useState<SoundPreset[]>(DEFAULT_PRESETS);
-  const [currentPresetId, setCurrentPresetId] = useState(DEFAULT_PRESETS[0].id);
+  const [currentPresetId, setCurrentPresetId] = useState(DEFAULT_PRESETS[0]?.id ?? "");
   const [showSettings, setShowSettings] = useState(false);
 
   const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
@@ -724,7 +724,7 @@ function Index() {
     if (presets.length <= 1) return;
     const newPresets = presets.filter(p => p.id !== id);
     setPresets(newPresets);
-    if (currentPresetId === id) setCurrentPresetId(newPresets[0].id);
+    if (currentPresetId === id) setCurrentPresetId(newPresets[0]?.id ?? "");
   };
 
   const updatePreset = (id: string, updates: Partial<SoundPreset>) => {
