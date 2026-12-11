@@ -201,7 +201,7 @@ function Index() {
   const sonSettingsRef = useRef(sonSettings);
   useEffect(() => { sonSettingsRef.current = sonSettings; }, [sonSettings]);
 
-  const currentPreset = presets.find(p => p.id === currentPresetId) ?? presets[0];
+  const currentPreset = presets.find(p => p.id === currentPresetId) ?? presets[0] ?? DEFAULT_PRESETS[0]!;
 
   const ensureAudio = useCallback(() => {
     if (!audioRef.current) {
