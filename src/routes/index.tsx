@@ -72,10 +72,10 @@ const DEFAULT_SONIFICATION: SonificationSettings = {
   bands: 30,
   baseOctave: 2,
   oscType: "auto",
-  volume: 0.08,
-  scanStep: 3,
-  filterFreq: 2000,
-  filterQ: 2,
+  volume: 0.12,
+  scanStep: 2,
+  filterFreq: 12000,
+  filterQ: 0.7,
   delayTime: 0,
   delayFeedback: 0,
   minBrightness: 20,
@@ -329,7 +329,7 @@ function Index() {
     const out = ctx.createGain();
     out.gain.value = 0;
     out.connect(master);
-    const wave = createPulseWave(ctx, 0.25);
+    const wave = createPulseWave(ctx, 0.125);
     const steps = [0, 2, 4, 7, 9];
     const base = 32.7 * Math.pow(2, octave - 1);
     const voices: Voice[] = [];
@@ -388,8 +388,8 @@ function Index() {
       const bank = getBank(rows, settings.baseOctave);
       const ctx = audioRef.current!;
       const now = ctx.currentTime;
-      const tc = 0.01 + settings.scanStep * 0.008;
-      bank.out.gain.setTargetAtTime(1, now, 0.05);
+      const tc = 0.002 + settings.scanStep * 0.0015;
+      bank.out.gain.setTargetAtTime(1, now, 0.012);
       const x0 = Math.max(0, Math.min(w - 3, Math.floor(canvasX) - 1));
       const rowH = h / rows;
       const norm = 1 / Math.sqrt(rows);
@@ -397,28 +397,43 @@ function Index() {
         const v = bank.voices[r]!;
         const yTop = Math.floor(h - (r + 1) * rowH);
         const yBot = Math.floor(h - r * rowH);
-        let R = 0, G = 0, B = 0, n = 0;
+        let red = 0, green = 0, blue = 0, n = 0, brightest = 0;
         for (let y = Math.max(0, yTop); y < Math.min(h, yBot); y++) {
           for (let dx = 0; dx < 3; dx++) {
             const i = (y * w + x0 + dx) * 4;
             const a = cache.data[i + 3] ?? 0;
             if (a < 30) continue;
-            R += cache.data[i] ?? 0; G += cache.data[i + 1] ?? 0; B += cache.data[i + 2] ?? 0; n++;
+            const R = cache.data[i] ?? 0;
+            const G = cache.data[i + 1] ?? 0;
+            const B = cache.data[i + 2] ?? 0;
+            const mx = Math.max(R, G, B);
+            const mn = Math.min(R, G, B);
+            const delta = mx - mn;
+            const bright = (R + G + B) / 3;
+            if (bright < settings.minBrightness) continue;
+            const sat = mx > 0 ? delta / mx : 0;
+            const energy = Math.pow(bright / 255, 0.9) * (0.18 + 0.82 * Math.pow(sat, 1.5));
+            let hue = 0;
+            if (delta > 8) {
+              if (mx === R) hue = 60 * (((G - B) / delta) % 6);
+              else if (mx === G) hue = 60 * ((B - R) / delta + 2);
+              else hue = 60 * ((R - G) / delta + 4);
+              if (hue < 0) hue += 360;
+            }
+            // Каждый пиксель попадает только в свой голос: тёплый / зелёный / холодный.
+            if (delta <= 8 || hue >= 210 && hue < 330) blue += energy;
+            else if (hue >= 90 && hue < 210) green += energy;
+            else red += energy;
+            brightest = Math.max(brightest, bright / 255);
+            n++;
           }
         }
-        let gp = 0, gt = 0, gs = 0, cutoff = settings.filterFreq;
-        if (n > 0) {
-          R /= n; G /= n; B /= n;
-          const bright = (R + G + B) / 3;
-          if (bright >= settings.minBrightness) {
-            const mx = Math.max(R, G, B), mn = Math.min(R, G, B);
-            const sat = mx > 0 ? (mx - mn) / mx : 0;
-            const amp = Math.pow(bright / 255, 1.5) * settings.volume * 4 * norm;
-            const sum = R + G + B || 1;
-            gp = amp * (R / sum); gt = amp * (G / sum) * 1.6; gs = amp * (B / sum) * 0.8;
-            cutoff = settings.filterFreq * (0.4 + sat * 1.2);
-          }
-        }
+        const scale = n > 0 ? settings.volume * 4 * norm / n : 0;
+        const forced = settings.oscType;
+        const gp = forced === "auto" || forced === "pulse" || forced === "square" ? red * scale : 0;
+        const gt = forced === "auto" || forced === "triangle" || forced === "sine" ? green * scale * 1.15 : 0;
+        const gs = forced === "auto" || forced === "square" || forced === "sawtooth" || forced === "noise" ? blue * scale : 0;
+        const cutoff = Math.max(5000, settings.filterFreq * (0.7 + brightest * 0.5));
         v.pulse.gain.setTargetAtTime(gp, now, tc);
         v.tri.gain.setTargetAtTime(gt, now, tc);
         v.sq.gain.setTargetAtTime(gs, now, tc);
@@ -738,6 +753,7 @@ function Index() {
   const handleImageLoad = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    ensureAudio();
     const img = new Image();
     img.onload = () => {
       setBgImage(img);
@@ -965,10 +981,11 @@ function Index() {
           <div className="rounded-xl border border-primary/50 bg-card p-4 shadow-lg">
             <div className="flex flex-wrap items-center gap-4">
               <div className="flex flex-col gap-1">
-                <span className="text-xs text-muted-foreground">🎨 Sonification изображения</span>
+                <span className="text-xs text-muted-foreground">Цвета изображения → звук</span>
+                <span className="text-xs text-muted-foreground">Тёплые: Pulse · Зелёные: Triangle · Холодные: Square</span>
                 <div className="flex gap-1">
                   <button
-                    onClick={() => setImageSonification(!imageSonification)}
+                    onClick={() => { ensureAudio(); setImageSonification(!imageSonification); }}
                     className={imageSonification ? btnPrimary : btn}
                   >
                     {imageSonification ? "🔊 ВКЛ" : "🔇 ВЫКЛ"}
@@ -1017,7 +1034,7 @@ function Index() {
                   </div>
                   <div className="flex flex-col gap-1">
                     <label className="text-xs text-muted-foreground">Фильтр: {sonSettings.filterFreq} Hz</label>
-                    <input type="range" min={200} max={8000} step={100} value={sonSettings.filterFreq} onChange={(e) => updateSonSettings({ filterFreq: Number(e.target.value) })} />
+                    <input type="range" min={200} max={16000} step={100} value={sonSettings.filterFreq} onChange={(e) => updateSonSettings({ filterFreq: Number(e.target.value) })} />
                   </div>
                   <div className="flex flex-col gap-1">
                     <label className="text-xs text-muted-foreground">Резонанс: {sonSettings.filterQ}</label>
