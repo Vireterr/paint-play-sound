@@ -47,6 +47,25 @@ type SonificationSettings = {
   minBrightness: number;
 };
 
+type ColorSlot = {
+  id: number; on: boolean; color: string; tolerance: number; threshold: number;
+  wave: "pulse12" | "pulse25" | "square" | "triangle" | "saw" | "noise";
+  octave: number; detune: number; glide: number;
+  filterType: "lowpass" | "bandpass" | "highpass"; cutoff: number; resonance: number;
+  attack: number; arp: "off" | "up" | "down" | "random"; pan: number; volume: number;
+};
+const SLOT_BASE = { on: true, tolerance: 35, threshold: 20, detune: 0, glide: 0, filterType: "lowpass" as const, cutoff: 12000, resonance: 0.7, attack: 4, arp: "off" as const, pan: 0, volume: 1 };
+const DEFAULT_SLOTS: ColorSlot[] = [
+  { ...SLOT_BASE, id: 1, color: "#e04030", wave: "pulse25", octave: 0, pan: -0.3 },
+  { ...SLOT_BASE, id: 2, color: "#30b050", wave: "triangle", octave: -1 },
+  { ...SLOT_BASE, id: 3, color: "#3060e0", wave: "square", octave: 0, arp: "up", pan: 0.3 },
+  { ...SLOT_BASE, id: 4, color: "#f0f0f0", wave: "noise", octave: 1, volume: 0.5 },
+];
+function hexToRgb(h: string): [number, number, number] {
+  const n = parseInt(h.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
 type Stroke = {
   pts: Pt[];
   presetId: string;
@@ -198,6 +217,10 @@ function Index() {
   useEffect(() => { loopSecRef.current = loopSec; }, [loopSec]);
   useEffect(() => { modeRef.current = mode; }, [mode]);
 
+  const [slots, setSlots] = useState<ColorSlot[]>(DEFAULT_SLOTS);
+  const slotsRef = useRef(slots);
+  useEffect(() => { slotsRef.current = slots; }, [slots]);
+  const [pickSlot, setPickSlot] = useState<number | null>(null);
   const sonSettingsRef = useRef(sonSettings);
   useEffect(() => { sonSettingsRef.current = sonSettings; }, [sonSettings]);
 
@@ -312,50 +335,69 @@ function Index() {
     [ensureAudio],
   );
 
-  type Voice = { pulse: GainNode; tri: GainNode; sq: GainNode; filter: BiquadFilterNode };
-  const bankRef = useRef<{ key: string; voices: Voice[]; out: GainNode } | null>(null);
+  type SlotVoice = { g: GainNode; osc: OscillatorNode | null; bp: BiquadFilterNode | null; freq: number };
+  type SlotBank = { voices: SlotVoice[]; filter: BiquadFilterNode; pan: StereoPannerNode; out: GainNode };
+  const bankRef = useRef<{ key: string; slots: SlotBank[]; out: GainNode } | null>(null);
   const imgCacheRef = useRef<{ img: HTMLImageElement; w: number; h: number; data: Uint8ClampedArray } | null>(null);
 
-  const getBank = useCallback((rows: number, octave: number) => {
+  const getBank = useCallback((rows: number, octave: number, slots: ColorSlot[]) => {
     const ctx = ensureAudio();
     const master = masterRef.current!;
-    const key = `${rows}:${octave}`;
+    const key = `${rows}:${octave}:` + slots.map((s) => `${s.wave}/${s.octave}/${s.detune}`).join("|");
     if (bankRef.current?.key === key) return bankRef.current;
     if (bankRef.current) {
       const old = bankRef.current.out;
-      old.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
-      setTimeout(() => old.disconnect(), 400);
+      old.gain.setTargetAtTime(0, ctx.currentTime, 0.03);
+      setTimeout(() => old.disconnect(), 300);
     }
     const out = ctx.createGain();
     out.gain.value = 0;
     out.connect(master);
-    const wave = createPulseWave(ctx, 0.125);
     const steps = [0, 2, 4, 7, 9];
     const base = 32.7 * Math.pow(2, octave - 1);
-    const voices: Voice[] = [];
-    for (let r = 0; r < rows; r++) {
-      const semis = 12 * Math.floor(r / 5) + (steps[r % 5] ?? 0);
-      const freq = base * Math.pow(2, semis / 12);
+    let noiseBuf: AudioBuffer | null = null;
+    const built: SlotBank[] = slots.map((s) => {
       const filter = ctx.createBiquadFilter();
-      filter.type = "lowpass";
       const pan = ctx.createStereoPanner();
-      pan.pan.value = ((r % 2) * 2 - 1) * 0.35 * (r / rows);
-      filter.connect(pan);
-      pan.connect(out);
-      const mk = (type: OscillatorType | "pulse") => {
-        const o = ctx.createOscillator();
-        if (type === "pulse") o.setPeriodicWave(wave); else o.type = type;
-        o.frequency.value = freq;
+      const sOut = ctx.createGain();
+      filter.connect(pan); pan.connect(sOut); sOut.connect(out);
+      let noiseSrc: AudioBufferSourceNode | null = null;
+      if (s.wave === "noise") {
+        if (!noiseBuf) {
+          noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+          const d = noiseBuf.getChannelData(0);
+          let v = 0;
+          for (let i = 0; i < d.length; i++) { if (i % 4 === 0) v = Math.random() * 2 - 1; d[i] = v; }
+        }
+        noiseSrc = ctx.createBufferSource();
+        noiseSrc.buffer = noiseBuf; noiseSrc.loop = true; noiseSrc.start();
+      }
+      const pw = s.wave === "pulse12" ? 0.125 : s.wave === "pulse25" ? 0.25 : 0;
+      const pwave = pw ? createPulseWave(ctx, pw) : null;
+      const voices: SlotVoice[] = [];
+      for (let r = 0; r < rows; r++) {
+        const semis = 12 * Math.floor(r / 5) + (steps[r % 5] ?? 0) + 12 * s.octave;
+        const freq = base * Math.pow(2, semis / 12) * Math.pow(2, s.detune / 1200);
         const g = ctx.createGain();
         g.gain.value = 0;
-        o.connect(g);
         g.connect(filter);
-        o.start();
-        return g;
-      };
-      voices.push({ pulse: mk("pulse"), tri: mk("triangle"), sq: mk("square"), filter });
-    }
-    bankRef.current = { key, voices, out };
+        if (noiseSrc) {
+          const bp = ctx.createBiquadFilter();
+          bp.type = "bandpass"; bp.frequency.value = Math.min(15000, freq * 4); bp.Q.value = 6;
+          noiseSrc.connect(bp); bp.connect(g);
+          voices.push({ g, osc: null, bp, freq });
+        } else {
+          const o = ctx.createOscillator();
+          if (pwave) o.setPeriodicWave(pwave);
+          else o.type = s.wave === "saw" ? "sawtooth" : s.wave === "triangle" ? "triangle" : "square";
+          o.frequency.value = freq;
+          o.connect(g); o.start();
+          voices.push({ g, osc: o, bp: null, freq });
+        }
+      }
+      return { voices, filter, pan, out: sOut };
+    });
+    bankRef.current = { key, slots: built, out };
     return bankRef.current;
   }, [ensureAudio]);
 
@@ -365,83 +407,94 @@ function Index() {
     if (bank && ctx) bank.out.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
   }, []);
 
-  // Спектрографический сонификатор: Y = высота, яркость = громкость, R/G/B = pulse/triangle/square
+  const ensureImgCache = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !bgImage) return null;
+    const w = Math.max(1, Math.floor(canvas.clientWidth));
+    const h = Math.max(1, Math.floor(canvas.clientHeight));
+    let cache = imgCacheRef.current;
+    if (!cache || cache.img !== bgImage || cache.w !== w || cache.h !== h) {
+      const off = document.createElement("canvas");
+      off.width = w; off.height = h;
+      const octx = off.getContext("2d", { willReadFrequently: true })!;
+      octx.drawImage(bgImage, 0, 0, w, h);
+      cache = { img: bgImage, w, h, data: octx.getImageData(0, 0, w, h).data };
+      imgCacheRef.current = cache;
+    }
+    return cache;
+  }, [bgImage]);
+
+  // Сонификатор по каналам: каждый пиксель идёт в ближайший подходящий цветовой слот
   const sonifyColumn = useCallback(
     (canvasX: number) => {
       if (!bgImage || !imageSonification) return;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const w = Math.max(1, Math.floor(canvas.clientWidth));
-      const h = Math.max(1, Math.floor(canvas.clientHeight));
-      let cache = imgCacheRef.current;
-      if (!cache || cache.img !== bgImage || cache.w !== w || cache.h !== h) {
-        const off = document.createElement("canvas");
-        off.width = w;
-        off.height = h;
-        const octx = off.getContext("2d", { willReadFrequently: true })!;
-        octx.drawImage(bgImage, 0, 0, w, h);
-        cache = { img: bgImage, w, h, data: octx.getImageData(0, 0, w, h).data };
-        imgCacheRef.current = cache;
-      }
+      const cache = ensureImgCache();
+      if (!cache) return;
+      const { w, h } = cache;
       const settings = sonSettingsRef.current;
+      const slots = slotsRef.current;
       const rows = Math.max(4, settings.bands);
-      const bank = getBank(rows, settings.baseOctave);
+      const bank = getBank(rows, settings.baseOctave, slots);
       const ctx = audioRef.current!;
       const now = ctx.currentTime;
-      const tc = 0.002 + settings.scanStep * 0.0015;
-      bank.out.gain.setTargetAtTime(1, now, 0.012);
+      bank.out.gain.setTargetAtTime(1, now, 0.01);
+      const targets = slots.map((s) => hexToRgb(s.color));
       const x0 = Math.max(0, Math.min(w - 3, Math.floor(canvasX) - 1));
       const rowH = h / rows;
       const norm = 1 / Math.sqrt(rows);
+      const arpStep = Math.floor(now / 0.06);
+      slots.forEach((s, si) => {
+        const sb = bank.slots[si]!;
+        sb.filter.type = s.filterType;
+        sb.filter.frequency.setTargetAtTime(s.cutoff, now, 0.02);
+        sb.filter.Q.value = s.resonance;
+        sb.pan.pan.setTargetAtTime(s.pan, now, 0.02);
+        sb.out.gain.setTargetAtTime(s.on ? s.volume : 0, now, 0.02);
+      });
+      const acc = slots.map(() => new Float32Array(rows));
+      const cnt = new Float32Array(rows);
       for (let r = 0; r < rows; r++) {
-        const v = bank.voices[r]!;
-        const yTop = Math.floor(h - (r + 1) * rowH);
-        const yBot = Math.floor(h - r * rowH);
-        let red = 0, green = 0, blue = 0, n = 0, brightest = 0;
-        for (let y = Math.max(0, yTop); y < Math.min(h, yBot); y++) {
+        const yTop = Math.max(0, Math.floor(h - (r + 1) * rowH));
+        const yBot = Math.min(h, Math.floor(h - r * rowH));
+        for (let y = yTop; y < yBot; y++) {
           for (let dx = 0; dx < 3; dx++) {
             const i = (y * w + x0 + dx) * 4;
-            const a = cache.data[i + 3] ?? 0;
-            if (a < 30) continue;
-            const R = cache.data[i] ?? 0;
-            const G = cache.data[i + 1] ?? 0;
-            const B = cache.data[i + 2] ?? 0;
-            const mx = Math.max(R, G, B);
-            const mn = Math.min(R, G, B);
-            const delta = mx - mn;
+            if ((cache.data[i + 3] ?? 0) < 30) continue;
+            const R = cache.data[i] ?? 0, G = cache.data[i + 1] ?? 0, B = cache.data[i + 2] ?? 0;
+            cnt[r]! += 1;
             const bright = (R + G + B) / 3;
-            if (bright < settings.minBrightness) continue;
-            const sat = mx > 0 ? delta / mx : 0;
-            const energy = Math.pow(bright / 255, 0.9) * (0.18 + 0.82 * Math.pow(sat, 1.5));
-            let hue = 0;
-            if (delta > 8) {
-              if (mx === R) hue = 60 * (((G - B) / delta) % 6);
-              else if (mx === G) hue = 60 * ((B - R) / delta + 2);
-              else hue = 60 * ((R - G) / delta + 4);
-              if (hue < 0) hue += 360;
+            let best = -1, bestD = Infinity;
+            for (let k = 0; k < slots.length; k++) {
+              const sl = slots[k]!;
+              if (!sl.on || bright < sl.threshold) continue;
+              const t = targets[k]!;
+              const d = Math.sqrt((R - t[0]) ** 2 + (G - t[1]) ** 2 + (B - t[2]) ** 2) / 441.7 * 100;
+              if (d <= sl.tolerance && d < bestD) { bestD = d; best = k; }
             }
-            // Каждый пиксель попадает только в свой голос: тёплый / зелёный / холодный.
-            if (delta <= 8 || hue >= 210 && hue < 330) blue += energy;
-            else if (hue >= 90 && hue < 210) green += energy;
-            else red += energy;
-            brightest = Math.max(brightest, bright / 255);
-            n++;
+            if (best >= 0) {
+              const sl = slots[best]!;
+              acc[best]![r]! += (1 - bestD / (sl.tolerance + 0.001)) * 0.5 + 0.5 * (bright / 255);
+            }
           }
         }
-        const scale = n > 0 ? settings.volume * 4 * norm / n : 0;
-        const forced = settings.oscType;
-        const gp = forced === "auto" || forced === "pulse" || forced === "square" ? red * scale : 0;
-        const gt = forced === "auto" || forced === "triangle" || forced === "sine" ? green * scale * 1.15 : 0;
-        const gs = forced === "auto" || forced === "square" || forced === "sawtooth" || forced === "noise" ? blue * scale : 0;
-        const cutoff = Math.max(5000, settings.filterFreq * (0.7 + brightest * 0.5));
-        v.pulse.gain.setTargetAtTime(gp, now, tc);
-        v.tri.gain.setTargetAtTime(gt, now, tc);
-        v.sq.gain.setTargetAtTime(gs, now, tc);
-        v.filter.frequency.setTargetAtTime(Math.min(16000, cutoff), now, tc);
-        v.filter.Q.value = settings.filterQ;
       }
+      slots.forEach((s, si) => {
+        const sb = bank.slots[si]!;
+        const tc = 0.001 + s.attack / 1000;
+        const ARP = s.arp === "up" ? [0, 4, 7, 12] : s.arp === "down" ? [12, 7, 4, 0] : s.arp === "random" ? [0, 7, 4, 12, 0, 12, 7, 4] : [0];
+        const off = ARP[arpStep % ARP.length] ?? 0;
+        const mul = Math.pow(2, off / 12);
+        for (let r = 0; r < rows; r++) {
+          const v = sb.voices[r]!;
+          const e = cnt[r]! > 0 ? acc[si]![r]! / cnt[r]! : 0;
+          v.g.gain.setTargetAtTime(e * settings.volume * 4 * norm, now, tc);
+          const f = v.freq * mul;
+          if (v.osc) v.osc.frequency.setTargetAtTime(f, now, 0.001 + s.glide / 1000);
+          else if (v.bp) v.bp.frequency.setTargetAtTime(Math.min(15000, f * 4), now, 0.002);
+        }
+      });
     },
-    [bgImage, imageSonification, getBank],
+    [bgImage, imageSonification, getBank, ensureImgCache],
   );
 
   useEffect(() => {
@@ -629,6 +682,16 @@ function Index() {
     e.currentTarget.setPointerCapture(e.pointerId);
     ensureAudio();
     const p = pos(e);
+    if (pickSlot !== null) {
+      const c = ensureImgCache();
+      if (c) {
+        const i = (Math.max(0, Math.min(c.h - 1, Math.floor(p.y))) * c.w + Math.max(0, Math.min(c.w - 1, Math.floor(p.x)))) * 4;
+        const hex = "#" + [c.data[i], c.data[i + 1], c.data[i + 2]].map((v) => (v ?? 0).toString(16).padStart(2, "0")).join("");
+        setSlots((all) => all.map((x, j) => j === pickSlot ? { ...x, color: hex } : x));
+      }
+      setPickSlot(null);
+      return;
+    }
     if (mode === "edit") {
       const hit = findHandle(p);
       dragRef.current = hit;
@@ -982,7 +1045,7 @@ function Index() {
             <div className="flex flex-wrap items-center gap-4">
               <div className="flex flex-col gap-1">
                 <span className="text-xs text-muted-foreground">Цвета изображения → звук</span>
-                <span className="text-xs text-muted-foreground">Тёплые: Pulse · Зелёные: Triangle · Холодные: Square</span>
+                <span className="text-xs text-muted-foreground">Каналы: цвет → свой синтезатор (Настройки)</span>
                 <div className="flex gap-1">
                   <button
                     onClick={() => { ensureAudio(); setImageSonification(!imageSonification); }}
@@ -1001,58 +1064,59 @@ function Index() {
             </div>
 
             {showSonSettings && (
-              <div className="mt-4 border-t border-border pt-4">
-                <h3 className="mb-3 text-sm font-semibold">Настройки озвучивания изображения</h3>
-                <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Голоса: {sonSettings.bands}</label>
+              <div className="mt-4 border-t border-border pt-4 space-y-3">
+                <div className="flex flex-wrap items-end gap-4">
+                  <label className="flex flex-col gap-1 text-xs text-muted-foreground">Голоса: {sonSettings.bands}
                     <input type="range" min={10} max={50} step={5} value={sonSettings.bands} onChange={(e) => updateSonSettings({ bands: Number(e.target.value) })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Октава: C{sonSettings.baseOctave}</label>
-                    <input type="range" min={2} max={5} step={1} value={sonSettings.baseOctave} onChange={(e) => updateSonSettings({ baseOctave: Number(e.target.value) })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Тембр</label>
-                    <select value={sonSettings.oscType} onChange={(e) => updateSonSettings({ oscType: e.target.value as OscType | "auto" })} className="rounded border border-border bg-background px-2 py-1 text-sm">
-                      <option value="auto">Авто (по цвету)</option>
-                      <option value="sine">Синус</option>
-                      <option value="triangle">Треугольник</option>
-                      <option value="sawtooth">Пила</option>
-                      <option value="square">Квадрат</option>
-                      <option value="pulse">Pulse</option>
-                      <option value="noise">Шум</option>
-                    </select>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Громкость: {Math.round(sonSettings.volume * 100)}%</label>
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-muted-foreground">Базовая октава: C{sonSettings.baseOctave}
+                    <input type="range" min={1} max={5} step={1} value={sonSettings.baseOctave} onChange={(e) => updateSonSettings({ baseOctave: Number(e.target.value) })} />
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-muted-foreground">Общая громкость: {Math.round(sonSettings.volume * 100)}%
                     <input type="range" min={0} max={30} step={1} value={sonSettings.volume * 100} onChange={(e) => updateSonSettings({ volume: Number(e.target.value) / 100 })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Плавность: {sonSettings.scanStep}</label>
-                    <input type="range" min={1} max={20} step={1} value={sonSettings.scanStep} onChange={(e) => updateSonSettings({ scanStep: Number(e.target.value) })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Фильтр: {sonSettings.filterFreq} Hz</label>
-                    <input type="range" min={200} max={16000} step={100} value={sonSettings.filterFreq} onChange={(e) => updateSonSettings({ filterFreq: Number(e.target.value) })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Резонанс: {sonSettings.filterQ}</label>
-                    <input type="range" min={0.1} max={20} step={0.1} value={sonSettings.filterQ} onChange={(e) => updateSonSettings({ filterQ: Number(e.target.value) })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Порог яркости: {sonSettings.minBrightness}</label>
-                    <input type="range" min={0} max={100} step={5} value={sonSettings.minBrightness} onChange={(e) => updateSonSettings({ minBrightness: Number(e.target.value) })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Эхо: {(sonSettings.delayTime * 1000).toFixed(0)} мс</label>
-                    <input type="range" min={0} max={1000} step={10} value={sonSettings.delayTime * 1000} onChange={(e) => updateSonSettings({ delayTime: Number(e.target.value) / 1000 })} />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-muted-foreground">Обратная связь: {Math.round(sonSettings.delayFeedback * 100)}%</label>
-                    <input type="range" min={0} max={90} step={5} value={sonSettings.delayFeedback * 100} onChange={(e) => updateSonSettings({ delayFeedback: Number(e.target.value) / 100 })} />
-                  </div>
+                  </label>
+                  <button onClick={() => setSlots((s) => s.length >= 6 ? s : [...s, { ...DEFAULT_SLOTS[0]!, id: Date.now(), color: "#ffffff" }])} className={btn}>+ Канал</button>
                 </div>
+                {slots.map((s, i) => {
+                  const up = (u: Partial<ColorSlot>) => setSlots((all) => all.map((x, j) => j === i ? { ...x, ...u } : x));
+                  const tg = <K extends keyof ColorSlot>(k: K, opts: { v: ColorSlot[K]; l: string }[]) => (
+                    <div className="inline-flex overflow-hidden rounded border border-border">
+                      {opts.map((o) => (
+                        <button key={String(o.v)} onClick={() => up({ [k]: o.v } as Partial<ColorSlot>)} className={`px-2 py-1 text-xs ${s[k] === o.v ? "bg-primary text-primary-foreground" : "bg-background"}`}>{o.l}</button>
+                      ))}
+                    </div>
+                  );
+                  const sl = (k: "tolerance" | "threshold" | "detune" | "glide" | "cutoff" | "resonance" | "attack" | "pan" | "volume", label: string, min: number, max: number, step: number) => (
+                    <label className="flex flex-col text-[11px] text-muted-foreground">{label}: {s[k]}
+                      <input type="range" min={min} max={max} step={step} value={s[k]} onChange={(e) => up({ [k]: Number(e.target.value) })} className="w-24" />
+                    </label>
+                  );
+                  return (
+                    <div key={s.id} className={`rounded-lg border p-2 ${s.on ? "border-border" : "border-border opacity-50"}`}>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button onClick={() => up({ on: !s.on })} className={`px-2 py-1 text-xs rounded border ${s.on ? "bg-primary text-primary-foreground" : "bg-background"}`}>{s.on ? "ON" : "OFF"}</button>
+                        <input type="color" value={s.color} onChange={(e) => up({ color: e.target.value })} className="h-7 w-10" />
+                        <button onClick={() => setPickSlot(pickSlot === i ? null : i)} className={`px-2 py-1 text-xs rounded border ${pickSlot === i ? "bg-primary text-primary-foreground" : "bg-background"}`}>{pickSlot === i ? "Кликни по картинке" : "Пипетка"}</button>
+                        {tg("wave", [{ v: "pulse12", l: "P12" }, { v: "pulse25", l: "P25" }, { v: "square", l: "SQR" }, { v: "triangle", l: "TRI" }, { v: "saw", l: "SAW" }, { v: "noise", l: "NOISE" }])}
+                        {tg("octave", [{ v: -2, l: "-2" }, { v: -1, l: "-1" }, { v: 0, l: "0" }, { v: 1, l: "+1" }, { v: 2, l: "+2" }])}
+                        {tg("filterType", [{ v: "lowpass", l: "LP" }, { v: "bandpass", l: "BP" }, { v: "highpass", l: "HP" }])}
+                        {tg("arp", [{ v: "off", l: "ARP off" }, { v: "up", l: "↑" }, { v: "down", l: "↓" }, { v: "random", l: "?" }])}
+                        <button onClick={() => setSlots((all) => all.filter((_, j) => j !== i))} className="ml-auto px-2 py-1 text-xs text-destructive">✕</button>
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-3">
+                        {sl("tolerance", "Допуск", 1, 100, 1)}
+                        {sl("threshold", "Порог", 0, 200, 5)}
+                        {sl("detune", "Detune ¢", -50, 50, 1)}
+                        {sl("glide", "Glide мс", 0, 300, 5)}
+                        {sl("cutoff", "Cutoff Hz", 100, 16000, 100)}
+                        {sl("resonance", "Res", 0.1, 20, 0.1)}
+                        {sl("attack", "Атака мс", 0, 200, 1)}
+                        {sl("pan", "Pan", -1, 1, 0.1)}
+                        {sl("volume", "Громк.", 0, 2, 0.05)}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
